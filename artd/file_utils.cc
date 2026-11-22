@@ -17,6 +17,11 @@
 #include "file_utils.h"
 
 #include <fcntl.h>
+#ifdef __ANDROID__
+#include <linux/f2fs.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -386,6 +391,17 @@ Result<void> FileHolderForCompilation::CommitAllOrAbandon() {
                          [](const std::string& s) { return std::string_view(s); });
 
   for (NewFile* file : files_to_commit) {
+#ifdef __ANDROID__
+    // Reclaim F2FS compressed blocks on newly compiled `.odex` and `.vdex` before commit
+    // so `bg-dexopt` and `cmd package compile` free space in realtime (skipping `.art`).
+    if (file->FinalPath().ends_with(".odex") || file->FinalPath().ends_with(".vdex")) {
+      long fl = 0;
+      if (ioctl(file->Fd(), FS_IOC_GETFLAGS, &fl) == 0 && (fl & FS_COMPR_FL) != 0) {
+        unsigned long long released = 0;
+        (void)ioctl(file->Fd(), F2FS_IOC_RELEASE_COMPRESS_BLOCKS, &released);
+      }
+    }
+#endif
     size_after_bytes_ += GetSize(file->TempPath()).value_or(0);
     size_before_bytes_ += GetSize(file->FinalPath()).value_or(0);
   }

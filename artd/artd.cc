@@ -18,6 +18,11 @@
 
 #include <fcntl.h>
 #include <fnmatch.h>
+#ifdef __ANDROID__
+#include <linux/f2fs.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <poll.h>
 #include <sys/inotify.h>
 #include <sys/mount.h>
@@ -1579,6 +1584,17 @@ ndk::ScopedAStatus Artd::BuildDex2OatArgs(const OutputArtifacts& in_outputArtifa
   if (in_dexoptOptions.generateAppImage) {
     FileInfo art_file = OR_RETURN_NON_FATAL(file_holder->OpenOutputFileForCommit(
         artifacts_path.art_path, odex_fs_permission, /*maybe_enable_verity=*/true));
+#ifdef __ANDROID__
+    // App images are already LZ4-compressed by dex2oat (`dalvik.vm.appimageformat`);
+    // explicitly mark FS_NOCOMP_FL before writes because NewFile uses a `.tmp` suffix.
+    {
+      long fl = 0;
+      if (ioctl(art_file.Fd(), FS_IOC_GETFLAGS, &fl) == 0) {
+        fl = (fl & ~FS_COMPR_FL) | FS_NOCOMP_FL;
+        (void)ioctl(art_file.Fd(), FS_IOC_SETFLAGS, &fl);
+      }
+    }
+#endif
     args->AddFd("--app-image-fd=%D", art_file.Fd());
   } else {
     file_holder->MarkFileForDeletion(artifacts_path.art_path);
@@ -1591,6 +1607,16 @@ ndk::ScopedAStatus Artd::BuildDex2OatArgs(const OutputArtifacts& in_outputArtifa
     std::string swap_file_path = ART_FORMAT("{}.swap", artifacts_path.oat_path);
     FileInfo swap_file_info = OR_RETURN_NON_FATAL(
         file_holder->OpenTemporaryOutputFile(swap_file_path, FsPermission{.uid = -1, .gid = -1}));
+#ifdef __ANDROID__
+    // Never F2FS-compress temporary dex2oat swap files.
+    {
+      long fl = 0;
+      if (ioctl(swap_file_info.Fd(), FS_IOC_GETFLAGS, &fl) == 0) {
+        fl = (fl & ~FS_COMPR_FL) | FS_NOCOMP_FL;
+        (void)ioctl(swap_file_info.Fd(), FS_IOC_SETFLAGS, &fl);
+      }
+    }
+#endif
     args->AddFd("--swap-fd=%D", swap_file_info.Fd());
   }
 
