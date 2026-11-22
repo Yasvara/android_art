@@ -2045,3 +2045,8 @@ ENTRY art_quick_indexof
     sub   a0, a2, a0
     ret
 END art_quick_indexof
+
+// Yasvara: Kait fallback stub on riscv64.
+ENTRY art_quick_kait_trampoline
+    tail art_quick_to_interpreter_bridge
+END art_quick_kait_trampoline

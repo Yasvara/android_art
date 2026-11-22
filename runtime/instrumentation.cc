@@ -43,6 +43,7 @@
 #include "jit/jit_code_cache.h"
 #include "jvalue-inl.h"
 #include "jvalue.h"
+#include "yasvara_kait.h"
 #include "mirror/class-inl.h"
 #include "mirror/dex_cache.h"
 #include "mirror/object-inl.h"
@@ -239,6 +240,12 @@ bool CompareExchange(uintptr_t ptr, uintptr_t old_value, uintptr_t new_value) {
 
 static void UpdateEntryPoints(ArtMethod* method, const void* new_code)
     REQUIRES_SHARED(Locks::mutator_lock_) {
+  // Yasvara: Kait preserves hooked method trampolines and deoptimized methods.
+  if (UNLIKELY(yasvara::IsKaitActive())) {
+    if (!yasvara::RedirectKaitEntryPointUpdate(&method, new_code)) {
+      return;
+    }
+  }
   if (kIsDebugBuild) {
     if (method->StillNeedsClinitCheckMayBeDead()) {
       CHECK(CanHandleInitializationCheck(new_code));

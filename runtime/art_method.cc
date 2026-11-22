@@ -28,6 +28,7 @@
 #include "class_linker-inl.h"
 #include "class_root-inl.h"
 #include "debugger.h"
+#include "yasvara_kait.h"
 #include "dex/class_accessor-inl.h"
 #include "dex/descriptors_names.h"
 #include "dex/dex_file-inl.h"
@@ -403,7 +404,8 @@ void ArtMethod::Invoke(Thread* self, uint32_t* args, uint32_t args_size, JValue*
   // Invocation by the interpreter, explicitly forcing interpretation over JIT to prevent
   // cycling around the various JIT/Interpreter methods that handle method invocation.
   if (UNLIKELY(!runtime->IsStarted() ||
-               (self->IsForceInterpreter() && !IsNative() && !IsProxyMethod() && IsInvokable()))) {
+               (self->IsForceInterpreter() && !IsNative() && !IsProxyMethod() && IsInvokable() &&
+                !(yasvara::IsKaitActive() && yasvara::IsKaitHooked(this))))) {
     if (IsStatic()) {
       art::interpreter::EnterInterpreterFromInvoke(
           self, this, nullptr, args, result, /*stay_in_interpreter=*/ true);

@@ -44,6 +44,7 @@
 #include "gc/allocator/art-dlmalloc.h"
 #include "gc/scoped_gc_critical_section.h"
 #include "handle.h"
+#include "oat/stack_map.h"
 #include "handle_scope-inl.h"
 #include "instrumentation.h"
 #include "intern_table.h"
@@ -1096,6 +1097,49 @@ void JitCodeCache::MoveObsoleteMethod(ArtMethod* old_method, ArtMethod* new_meth
   if (code_map != osr_code_map_.end()) {
     osr_code_map_.Put(new_method, code_map->second);
     osr_code_map_.erase(old_method);
+  }
+}
+
+void JitCodeCache::DeoptimizeCallersInlining(Thread* self, ArtMethod* target) {
+  if (target == nullptr) return;
+  const uint32_t target_dex_idx = target->GetDexMethodIndex();
+  std::vector<ArtMethod*> to_invalidate;
+  {
+    ScopedDebugDisallowReadBarriers sddrb(self);
+    ReaderMutexLock mu(self, *Locks::jit_mutator_lock_);
+    for (const auto& entry : method_code_map_) {
+      ArtMethod* caller = entry.second;
+      if (caller == nullptr || caller == target) continue;
+      const OatQuickMethodHeader* header = OatQuickMethodHeader::FromCodePointer(entry.first);
+      if (header == nullptr || !header->IsOptimized()) continue;
+      const uint8_t* code_info_data = header->GetOptimizedCodeInfoPtr();
+      if (code_info_data == nullptr || !CodeInfo::HasInlineInfo(code_info_data)) continue;
+      CodeInfo code_info = CodeInfo::DecodeInlineInfoOnly(header);
+      bool matched = false;
+      for (StackMap sm : code_info.GetStackMaps()) {
+        if (!sm.HasInlineInfo()) continue;
+        for (InlineInfo ii : code_info.GetInlineInfosOf(sm)) {
+          if (ii.EncodesArtMethod()) {
+            if (ii.GetArtMethod() == target) {
+              matched = true;
+              break;
+            }
+          } else if (code_info.GetMethodIndexOf(ii) == target_dex_idx &&
+                     caller->GetDexFile() == target->GetDexFile()) {
+            matched = true;
+            break;
+          }
+        }
+        if (matched) break;
+      }
+      if (matched) {
+        to_invalidate.push_back(caller);
+      }
+    }
+  }
+  instrumentation::Instrumentation* instr = Runtime::Current()->GetInstrumentation();
+  for (ArtMethod* caller : to_invalidate) {
+    instr->ReinitializeMethodsCode(caller);
   }
 }
 

@@ -446,6 +446,7 @@ cc_defaults {
         "verifier/register_line.cc",
         "verifier/verifier_deps.cc",
         "well_known_classes.cc",
+        "yasvara_kait.cc",
 
         "arch/context.cc",
         "arch/instruction_set_features.cc",

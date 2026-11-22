@@ -2888,3 +2888,39 @@ ENTRY art_quick_method_exit_hook
     CALL_SYMBOL art_quick_do_long_jump        // (Context*)
     brk 0  // Unreached
 END art_quick_method_exit_hook
+
+    /*
+     * Yasvara: Kait zero-memfd quick dispatch trampoline.
+     * x0 = target ArtMethod*; x1..x7, d0..d7 = arguments (preserved).
+     * Clobbers only caller-saved scratch registers xIP0 (x16), xIP1 (x17), x9, x10, x11.
+     */
+    .extern g_yasvara_kait_table
+    .hidden g_yasvara_kait_table
+ENTRY art_quick_kait_trampoline
+#if __has_feature(hwaddress_sanitizer)
+    adrp    xIP0, :pg_hi21_nc:g_yasvara_kait_table
+#else
+    adrp    xIP0, g_yasvara_kait_table
+#endif
+    add     xIP0, xIP0, :lo12:g_yasvara_kait_table
+    ldp     xIP1, x9, [xIP0]             // xIP1 = entries, x9 = mask
+    cbz     xIP1, .Lkait_fallback
+    lsr     x10, x0, #5
+    eor     x10, x10, x0, lsr #13
+    and     x10, x10, x9
+.Lkait_probe:
+    add     xIP0, xIP1, x10, lsl #4      // &entries[idx], sizeof(YasvaraKaitSlot) == 16
+    ldr     x11, [xIP0]                  // slot->target
+    cmp     x11, x0
+    beq     .Lkait_found
+    cbz     x11, .Lkait_fallback
+    add     x10, x10, #1
+    and     x10, x10, x9
+    b       .Lkait_probe
+.Lkait_found:
+    ldr     x0, [xIP0, #8]               // x0 = slot->hook (ArtMethod*)
+    ldr     xIP0, [x0, #ART_METHOD_QUICK_CODE_OFFSET_64]
+    br      xIP0
+.Lkait_fallback:
+    b       art_quick_to_interpreter_bridge
+END art_quick_kait_trampoline

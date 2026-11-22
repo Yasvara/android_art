@@ -15,6 +15,7 @@
  */
 
 #include "class_linker.h"
+#include "yasvara_kait.h"
 
 #include <unistd.h>
 
@@ -489,6 +490,10 @@ ClassLinker::VisiblyInitializedCallback* ClassLinker::MarkClassInitialized(
 
 const void* ClassLinker::RegisterNative(
     Thread* self, ArtMethod* method, const void* native_method) {
+  // Yasvara: Kait routes native registration on a hooked method to its backup.
+  if (UNLIKELY(yasvara::IsKaitActive())) {
+    method = yasvara::ResolveKaitBackupOrSelf(method);
+  }
   CHECK(method->IsNative()) << method->PrettyMethod();
   CHECK(native_method != nullptr) << method->PrettyMethod();
   void* new_native_method = nullptr;
@@ -517,6 +522,10 @@ const void* ClassLinker::RegisterNative(
 }
 
 void ClassLinker::UnregisterNative(Thread* self, ArtMethod* method) {
+  // Yasvara: Kait routes native unregistration on a hooked method to its backup.
+  if (UNLIKELY(yasvara::IsKaitActive())) {
+    method = yasvara::ResolveKaitBackupOrSelf(method);
+  }
   CHECK(method->IsNative()) << method->PrettyMethod();
   // Restore stub to lookup native pointer via dlsym.
   if (method->IsCriticalNative()) {

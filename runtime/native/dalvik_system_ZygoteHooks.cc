@@ -43,6 +43,7 @@
 #include "startup_completed_task.h"
 #include "thread-current-inl.h"
 #include "thread_list.h"
+#include "yasvara_kait.h"
 #include "trace.h"
 
 #include <sys/resource.h>
@@ -340,6 +341,14 @@ static void ZygoteHooks_nativePostForkChild(JNIEnv* env,
   runtime->SetLoadAppImageStartupCacheEnabled(
       (runtime_flags & USE_APP_IMAGE_STARTUP_CACHE) != 0u);
   runtime_flags &= ~USE_APP_IMAGE_STARTUP_CACHE;
+
+  // Yasvara: Kait ROM-native hook seam (consumed here; never active on unscoped processes).
+  if ((runtime_flags & yasvara::kZygoteFlagKait) != 0u) {
+    if (!is_zygote) {
+      yasvara::ActivateKait(runtime);
+    }
+    runtime_flags &= ~yasvara::kZygoteFlagKait;
+  }
 
   if (runtime_flags != 0) {
     LOG(ERROR) << StringPrintf("Unknown bits set in runtime_flags: %#x", runtime_flags);

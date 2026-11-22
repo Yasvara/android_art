@@ -21,6 +21,7 @@
 
 #include "app_info.h"
 #include "art_method-inl.h"
+#include "yasvara_kait.h"
 #include "base/file_utils.h"
 #include "base/logging.h"  // For VLOG.
 #include "base/memfd.h"
@@ -1331,6 +1332,10 @@ void Jit::RegisterAppInfo(AppInfo::CodeType code_type, const std::string& compil
 void Jit::AddCompileTask(Thread* self,
                          ArtMethod* method,
                          CompilationKind compilation_kind) {
+  // Yasvara: Kait prevents JIT recompilation of hooked or deoptimized methods.
+  if (UNLIKELY(yasvara::IsKaitActive() && yasvara::IsKaitHookedOrDeoptimized(method))) {
+    return;
+  }
   if (thread_pool_ != nullptr) {
     thread_pool_->AddTask(self, method, compilation_kind);
   }

@@ -28,6 +28,7 @@
 #include "base/pointer_size.h"
 #include "class_linker.h"
 #include "class_root-inl.h"
+#include "yasvara_kait.h"
 #include "com_android_art_flags.h"
 #include "debugger.h"
 #include "dex/dex_file_types.h"
@@ -100,6 +101,11 @@ bool ShouldStayInSwitchInterpreter(ArtMethod* method)
   }
 
   if (UNLIKELY(method->IsNative() || method->IsProxyMethod())) {
+    return false;
+  }
+
+  // Yasvara: Kait hooked methods must always exit through art_quick_kait_trampoline.
+  if (UNLIKELY(yasvara::IsKaitActive() && yasvara::IsKaitHooked(method))) {
     return false;
   }
 

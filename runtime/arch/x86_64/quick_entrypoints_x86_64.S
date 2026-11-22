@@ -2110,3 +2110,8 @@ DEFINE_FUNCTION art_quick_method_exit_hook
     call SYMBOL(art_quick_do_long_jump)
     UNREACHABLE
 END_FUNCTION art_quick_method_exit_hook
+
+// Yasvara: Kait fallback stub on x86_64 (host ART builds).
+DEFINE_FUNCTION art_quick_kait_trampoline
+    jmp SYMBOL(art_quick_to_interpreter_bridge)
+END_FUNCTION art_quick_kait_trampoline

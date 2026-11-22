@@ -2491,3 +2491,43 @@ ENTRY art_quick_method_exit_hook
     bl  art_quick_do_long_jump                @ (Context*)
     bkpt  // Unreached
 END art_quick_method_exit_hook
+
+    /*
+     * Yasvara: Kait zero-memfd quick dispatch trampoline (ARM32/Thumb-2).
+     * r0 = target ArtMethod*; preserves r1..r11, sp, lr, fp regs.
+     */
+    .extern g_yasvara_kait_table
+    .hidden g_yasvara_kait_table
+ENTRY art_quick_kait_trampoline
+    push    {r4, r5, r6, r7}
+    .cfi_adjust_cfa_offset 16
+    movw    r4, #:lower16:(g_yasvara_kait_table - (.Lkait_arm_pc + 4))
+    movt    r4, #:upper16:(g_yasvara_kait_table - (.Lkait_arm_pc + 4))
+.Lkait_arm_pc:
+    add     r4, pc
+    ldr     r5, [r4, #0]                 @ r5 = entries
+    ldr     r6, [r4, #4]                 @ r6 = mask
+    cbz     r5, .Lkait_arm_fallback
+    lsr     r7, r0, #5
+    eor     r7, r7, r0, lsr #13
+    and     r7, r7, r6
+.Lkait_arm_probe:
+    add     r4, r5, r7, lsl #3           @ &entries[idx], sizeof(YasvaraKaitSlot) == 8
+    ldr     r12, [r4, #0]                @ slot->target
+    cmp     r12, r0
+    beq     .Lkait_arm_found
+    cmp     r12, #0
+    beq     .Lkait_arm_fallback
+    add     r7, r7, #1
+    and     r7, r7, r6
+    b       .Lkait_arm_probe
+.Lkait_arm_found:
+    ldr     r0, [r4, #4]                 @ r0 = slot->hook (ArtMethod*)
+    ldr     r12, [r0, #ART_METHOD_QUICK_CODE_OFFSET_32]
+    pop     {r4, r5, r6, r7}
+    .cfi_adjust_cfa_offset -16
+    bx      r12
+.Lkait_arm_fallback:
+    pop     {r4, r5, r6, r7}
+    b       art_quick_to_interpreter_bridge
+END art_quick_kait_trampoline
