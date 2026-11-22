@@ -66,6 +66,7 @@ Arm64FeaturesUniquePtr Arm64InstructionSetFeatures::FromVariant(
   static const char* arm64_variants_with_crc[] = {
       "default",
       "generic",
+      "cortex-a720",
       "cortex-a35",
       "cortex-a53",
       "cortex-a53.a57",
@@ -85,6 +86,7 @@ Arm64FeaturesUniquePtr Arm64InstructionSetFeatures::FromVariant(
   };
 
   static const char* arm64_variants_with_lse[] = {
+      "cortex-a720",
       "cortex-a55",
       "cortex-a75",
       "cortex-a76",
@@ -93,6 +95,7 @@ Arm64FeaturesUniquePtr Arm64InstructionSetFeatures::FromVariant(
   };
 
   static const char* arm64_variants_with_fp16[] = {
+      "cortex-a720",
       "cortex-a55",
       "cortex-a75",
       "cortex-a76",
@@ -101,6 +104,7 @@ Arm64FeaturesUniquePtr Arm64InstructionSetFeatures::FromVariant(
   };
 
   static const char* arm64_variants_with_dotprod[] = {
+      "cortex-a720",
       "cortex-a55",
       "cortex-a75",
       "cortex-a76",
@@ -135,6 +139,7 @@ Arm64FeaturesUniquePtr Arm64InstructionSetFeatures::FromVariant(
     // Check to see if this is an expected variant. `other_arm64_known_variants` contains the
     // variants which do *not* need a fix for a53 erratum 835769.
     static const char* other_arm64_known_variants[] = {
+        "cortex-a720",
         "cortex-a35",
         "cortex-a55",
         "cortex-a75",

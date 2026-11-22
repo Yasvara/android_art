@@ -166,6 +166,19 @@ func globalFlags(ctx android.LoadHookContext) ([]string, []string) {
 func deviceFlags(ctx android.LoadHookContext) []string {
 	var cflags []string
 	deviceFrameSizeLimit := 1744
+	if cc.FullLTO(ctx.Config()) {
+		// With the whole library visible the inliner folds callees into their
+		// callers far more than ThinLTO's import limit allowed, so frames grow
+		// legitimately (Runtime::PreZygoteFork lands at 1840). The hard
+		// constraint is ART_STACK_OVERFLOW_GAP: implicit stack overflow checks
+		// rely on no single native frame stepping over the guard region, and
+		// instruction_set.cc static_asserts the limit stays under the gap.
+		// 6144 keeps 2 KiB headroom to the 8192 gap (signal_dumper's
+		// DumpProcess lands at 4752 under --lto-O3). That is still tighter than
+		// the 7400 that sanitizer builds already run with, and arm64 also has
+		// -fstack-clash-protection probing every page of a large frame.
+		deviceFrameSizeLimit = 6144
+	}
 	if len(ctx.Config().SanitizeDevice()) > 0 {
 		deviceFrameSizeLimit = 7400
 	}

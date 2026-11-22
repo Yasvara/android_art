@@ -390,6 +390,13 @@ ALWAYS_INLINE inline static bool ThrowIAEIfFieldIsNotOverwritable(ObjPtr<mirror:
   // Write-protected fields can be modified via System.setIn/setOut/setErr methods only.
   // However, before Android C, reflection and JNI APIs were allowed to modify them.
   if (art_field->IsWriteProtected(field->GetDeclaringClass())) {
+    // Yasvara: android.os.Build and Build$VERSION stay writable, as they were through
+    // Android B, for the platform's per-process device profiles (android.security.yasvara).
+    if (art_field != WellKnownClasses::java_lang_System_in &&
+        art_field != WellKnownClasses::java_lang_System_out &&
+        art_field != WellKnownClasses::java_lang_System_err) {
+      return false;
+    }
     // See `ArtField::IsUnmodifiable()`.
     uint32_t target_sdk_version = Runtime::Current()->GetTargetSdkVersion();
     if (IsSdkVersionSetAndAtMost(target_sdk_version, SdkVersion::kB)) {
