@@ -4082,6 +4082,31 @@ const JNINativeInterface* GetRuntimeShutdownNativeInterface() {
   return &gJniSleepForeverStub;
 }
 
+// Yasvara Zygisk: replace one already-registered JNI native and return the previous entry.
+// Hidden internal visibility (zero .dynsym export on libart.so); handed out once via
+// JavaVMExt::HandleGetEnv only while getuid() == 0 during Zygote specialization.
+void* YasvaraZygiskHookJniInternal(
+    JNIEnv* env, jclass java_class, const char* name, const char* sig, void* fn) {
+  if (env == nullptr || java_class == nullptr || name == nullptr || sig == nullptr) {
+    return nullptr;
+  }
+  ScopedObjectAccess soa(env);
+  ObjPtr<mirror::Class> c = soa.Decode<mirror::Class>(java_class);
+  ArtMethod* method = nullptr;
+  for (ObjPtr<mirror::Class> current = c; current != nullptr; current = current->GetSuperClass()) {
+    method = FindMethod<true>(current, name, sig);
+    if (method != nullptr) break;
+  }
+  if (method == nullptr || !method->IsNative()) {
+    return nullptr;
+  }
+  void* previous = method->GetEntryPointFromJni();
+  if (fn != nullptr) {
+    Runtime::Current()->GetClassLinker()->RegisterNative(soa.Self(), method, fn);
+  }
+  return previous;
+}
+
 }  // namespace art
 
 std::ostream& operator<<(std::ostream& os, const jobjectRefType& rhs) {

@@ -17,6 +17,8 @@
 #include "java_vm_ext-inl.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
+#include <atomic>
 #include <string_view>
 
 #include "android-base/stringprintf.h"
@@ -58,6 +60,10 @@ namespace art HIDDEN {
 
 using android::base::StringAppendF;
 using android::base::StringAppendV;
+
+// Internal HIDDEN helper in jni_internal.cc (zero .dynsym export on libart.so).
+void* YasvaraZygiskHookJniInternal(
+    JNIEnv* env, jclass java_class, const char* name, const char* sig, void* fn);
 
 // Maximum number of global references (must fit in 16 bits).
 static constexpr size_t kGlobalsMax = 51200;
@@ -574,6 +580,17 @@ jint JavaVMExt::HandleGetEnv(/*out*/void** env, jint version) {
     } else if (res != JNI_EVERSION) {
       LOG(ERROR) << "Error returned from a plugin GetEnv handler! " << res;
       return res;
+    }
+  }
+  // Yasvara Zygisk: one-shot UID-0-only handoff before Zygote drops privileges.
+  // Never reachable by app code (getuid() != 0) and zero exported symbols on libart.so.
+  static constexpr jint kZygiskHookJniMagic = 0x595A4A48;  // 'YZJH'
+  if (version == kZygiskHookJniMagic && getuid() == 0) {
+    static std::atomic<bool> claimed{false};
+    bool expected = false;
+    if (claimed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+      *env = reinterpret_cast<void*>(&YasvaraZygiskHookJniInternal);
+      return JNI_OK;
     }
   }
   LOG(ERROR) << "Bad JNI version passed to GetEnv: " << version;
