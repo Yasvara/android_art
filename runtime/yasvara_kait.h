@@ -7,6 +7,8 @@
 #define ART_RUNTIME_YASVARA_KAIT_H_
 
 #include <jni.h>
+
+#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,7 +27,7 @@ namespace yasvara {
 // Ignored unless ActivateKait() was invoked for a YASVARA_KAIT-flagged process,
 // and sealed after the first successful claim so application code can never probe it.
 static constexpr jint kKaitOpsMagic = 0x594B4149;  // 'YKAI'
-static constexpr uint32_t kKaitOpsAbiVersion = 1;
+static constexpr uint32_t kKaitOpsAbiVersion = 2;
 
 // Zygote runtime flag consumed in ZygoteHooks_nativePostForkChild.
 // Matches com.android.internal.os.Zygote.YASVARA_KAIT.
@@ -68,14 +70,22 @@ struct KaitArtOps {
 
   // Returns JNI_TRUE if `exec` is a Proxy class method.
   jboolean (*is_proxy_method)(JNIEnv* env, jobject exec);
+  // ABI 2: hooks every (targets[i], hooks[i], backups[i]) under one ScopedSuspendAll and one JIT
+  // caller scan. `results` (may be null) gets one flag per entry. Returns the number hooked.
+  jint (*hook_methods)(JNIEnv* env, jobjectArray targets, jobjectArray hooks,
+                       jobjectArray backups, jbooleanArray results);
 };
 
 // Activates Kait inside this child process after Zygote fork and registers the
 // one-shot GetEnv hook. Never called for unscoped processes.
 void ActivateKait(Runtime* runtime);
 
-// Fast lock-free check used by ART internal guards. Always false on unscoped processes.
-bool IsKaitActive();
+extern std::atomic<bool> g_kait_active;
+
+// Inline so unscoped processes pay one relaxed load on interpreter and JIT paths.
+ALWAYS_INLINE inline bool IsKaitActive() {
+  return g_kait_active.load(std::memory_order_relaxed);
+}
 
 // Returns true if `method` is currently hooked by Kait.
 bool IsKaitHooked(ArtMethod* method);

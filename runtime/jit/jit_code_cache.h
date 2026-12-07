@@ -383,8 +383,9 @@ class JitCodeCache {
   EXPORT void MoveObsoleteMethod(ArtMethod* old_method, ArtMethod* new_method)
       REQUIRES(!Locks::jit_lock_) REQUIRES(Locks::mutator_lock_);
 
-  // Yasvara: Kait selectively invalidates JIT-compiled callers whose InlineInfo inlined `target`.
-  void DeoptimizeCallersInlining(Thread* self, ArtMethod* target)
+  // Yasvara: Kait invalidates JIT-compiled callers whose InlineInfo inlined any of `targets`,
+  // in one pass over the code map.
+  void DeoptimizeCallersInlining(Thread* self, const std::vector<ArtMethod*>& targets)
       REQUIRES(!Locks::jit_lock_) REQUIRES_SHARED(Locks::mutator_lock_);
 
   // Dynamically change whether we want to garbage collect code.

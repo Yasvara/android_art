@@ -1100,35 +1100,37 @@ void JitCodeCache::MoveObsoleteMethod(ArtMethod* old_method, ArtMethod* new_meth
   }
 }
 
-void JitCodeCache::DeoptimizeCallersInlining(Thread* self, ArtMethod* target) {
-  if (target == nullptr) return;
-  const uint32_t target_dex_idx = target->GetDexMethodIndex();
+void JitCodeCache::DeoptimizeCallersInlining(Thread* self,
+                                             const std::vector<ArtMethod*>& targets) {
+  if (targets.empty()) return;
+  std::unordered_set<ArtMethod*> target_set(targets.begin(), targets.end());
+  std::set<std::pair<const DexFile*, uint32_t>> target_refs;
+  for (ArtMethod* t : targets) {
+    target_refs.emplace(t->GetDexFile(), t->GetDexMethodIndex());
+  }
   std::vector<ArtMethod*> to_invalidate;
   {
     ScopedDebugDisallowReadBarriers sddrb(self);
     ReaderMutexLock mu(self, *Locks::jit_mutator_lock_);
     for (const auto& entry : method_code_map_) {
       ArtMethod* caller = entry.second;
-      if (caller == nullptr || caller == target) continue;
+      if (caller == nullptr || target_set.count(caller) != 0) continue;
       const OatQuickMethodHeader* header = OatQuickMethodHeader::FromCodePointer(entry.first);
       if (header == nullptr || !header->IsOptimized()) continue;
       const uint8_t* code_info_data = header->GetOptimizedCodeInfoPtr();
       if (code_info_data == nullptr || !CodeInfo::HasInlineInfo(code_info_data)) continue;
       CodeInfo code_info = CodeInfo::DecodeInlineInfoOnly(header);
+      const DexFile* caller_dex = caller->GetDexFile();
       bool matched = false;
       for (StackMap sm : code_info.GetStackMaps()) {
         if (!sm.HasInlineInfo()) continue;
         for (InlineInfo ii : code_info.GetInlineInfosOf(sm)) {
           if (ii.EncodesArtMethod()) {
-            if (ii.GetArtMethod() == target) {
-              matched = true;
-              break;
-            }
-          } else if (code_info.GetMethodIndexOf(ii) == target_dex_idx &&
-                     caller->GetDexFile() == target->GetDexFile()) {
-            matched = true;
-            break;
+            matched = target_set.count(ii.GetArtMethod()) != 0;
+          } else {
+            matched = target_refs.count({caller_dex, code_info.GetMethodIndexOf(ii)}) != 0;
           }
+          if (matched) break;
         }
         if (matched) break;
       }

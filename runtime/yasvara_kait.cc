@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <memory>
+#include <set>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -43,6 +45,8 @@ HIDDEN YasvaraKaitTable g_yasvara_kait_table = {nullptr, 0};
 namespace art HIDDEN {
 namespace yasvara {
 
+std::atomic<bool> g_kait_active{false};
+
 namespace {
 
 struct HookRecord {
@@ -50,7 +54,6 @@ struct HookRecord {
   ArtMethod* backup;
 };
 
-std::atomic<bool> g_kait_active{false};
 std::atomic<bool> g_kait_ops_claimed{false};
 
 // Leaf mutex: never acquire ART locks while holding g_state_mutex.
@@ -66,6 +69,77 @@ std::vector<YasvaraKaitSlot*> g_retired_tables;
 inline size_t HashArtMethod(const void* ptr, uintptr_t mask) {
   const uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
   return static_cast<size_t>(((v >> 5) ^ (v >> 13)) & mask);
+}
+
+// Read-mostly view of g_hook_records + g_deopt_methods for the interpreter, JIT and
+// instrumentation guards. Rebuilt copy-on-write under g_state_mutex. Readers hold the mutator
+// lock and never cross a suspend point while holding a table, so every retired table is
+// unreachable inside a ScopedSuspendAll and is freed there.
+constexpr uint32_t kMetaHooked = 1u;
+constexpr uint32_t kMetaDeopt = 2u;
+
+struct MetaEntry {
+  ArtMethod* key;
+  ArtMethod* backup;
+  uint32_t flags;
+};
+
+struct MetaTable {
+  uintptr_t mask;
+  std::unique_ptr<MetaEntry[]> entries;
+};
+
+std::atomic<const MetaTable*> g_meta{nullptr};
+std::vector<const MetaTable*> g_retired_meta;  // guarded by g_state_mutex
+
+MetaEntry* MetaSlot(MetaTable* t, ArtMethod* m) {
+  size_t idx = HashArtMethod(m, t->mask);
+  while (t->entries[idx].key != nullptr && t->entries[idx].key != m) {
+    idx = (idx + 1) & t->mask;
+  }
+  return &t->entries[idx];
+}
+
+// Requires g_state_mutex.
+void PublishMetaLocked() {
+  const size_t n = g_hook_records.size() + g_deopt_methods.size();
+  MetaTable* table = nullptr;
+  if (n != 0) {
+    size_t cap = 16;
+    while (cap < n * 2) cap <<= 1;
+    table = new MetaTable{static_cast<uintptr_t>(cap - 1), std::make_unique<MetaEntry[]>(cap)};
+    for (const auto& [target, record] : g_hook_records) {
+      MetaEntry* e = MetaSlot(table, target);
+      e->key = target;
+      e->backup = record.backup;
+      e->flags |= kMetaHooked;
+    }
+    for (ArtMethod* m : g_deopt_methods) {
+      MetaEntry* e = MetaSlot(table, m);
+      e->key = m;
+      e->flags |= kMetaDeopt;
+    }
+  }
+  const MetaTable* old = g_meta.exchange(table, std::memory_order_acq_rel);
+  if (old != nullptr) g_retired_meta.push_back(old);
+}
+
+// Requires g_state_mutex and ScopedSuspendAll.
+void ReclaimRetiredMetaLocked() {
+  for (const MetaTable* t : g_retired_meta) delete t;
+  g_retired_meta.clear();
+}
+
+ALWAYS_INLINE inline const MetaEntry* FindMeta(ArtMethod* m) {
+  const MetaTable* t = g_meta.load(std::memory_order_acquire);
+  if (t == nullptr) return nullptr;
+  size_t idx = HashArtMethod(m, t->mask);
+  for (;;) {
+    const MetaEntry& e = t->entries[idx];
+    if (e.key == m) return &e;
+    if (e.key == nullptr) return nullptr;
+    idx = (idx + 1) & t->mask;
+  }
 }
 
 // Must be called under ScopedSuspendAll so no mutator thread can be inside
@@ -145,31 +219,23 @@ ArtMethod* DecodeExecutable(ScopedObjectAccess& soa, jobject exec)
   return mirror_exec->GetArtMethod();
 }
 
-jboolean KaitHookMethod(JNIEnv* env, jobject target_exec, jobject hook_exec, jobject backup_exec) {
-  if (target_exec == nullptr || hook_exec == nullptr || backup_exec == nullptr) {
-    return JNI_FALSE;
-  }
+struct HookRequest {
+  ArtMethod* target;
+  ArtMethod* hook;
+  ArtMethod* backup;
+  bool ok;
+};
 
-  ArtMethod* target = nullptr;
-  ArtMethod* hook = nullptr;
-  ArtMethod* backup = nullptr;
-  {
-    ScopedObjectAccess soa(env);
-    target = DecodeExecutable(soa, target_exec);
-    hook = DecodeExecutable(soa, hook_exec);
-    backup = DecodeExecutable(soa, backup_exec);
-    if (target == nullptr || hook == nullptr || backup == nullptr) {
-      return JNI_FALSE;
-    }
-    if (target->IsAbstract()) {
-      return JNI_FALSE;
-    }
-  }
-
+// One ScopedSuspendAll and one JIT caller scan for the whole batch.
+jint HookBatch(JNIEnv* env, std::vector<HookRequest>& reqs) {
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);
-    if (g_hook_records.find(target) != g_hook_records.end()) {
-      return JNI_FALSE;  // already hooked
+    std::unordered_set<ArtMethod*> seen;
+    for (HookRequest& r : reqs) {
+      if (!r.ok) continue;
+      if (g_hook_records.find(r.target) != g_hook_records.end() || !seen.insert(r.target).second) {
+        r.ok = false;  // already hooked
+      }
     }
   }
 
@@ -177,56 +243,131 @@ jboolean KaitHookMethod(JNIEnv* env, jobject target_exec, jobject hook_exec, job
   Runtime* runtime = Runtime::Current();
   const PointerSize ptr_size = runtime->GetClassLinker()->GetImagePointerSize();
   const void* kait_trampoline = GetQuickKaitTrampoline();
+  jit::Jit* jit = runtime->GetJit();
 
-  bool is_proxy = false;
+  jint hooked = 0;
+  std::vector<ArtMethod*> jit_targets;
   {
     ScopedSuspendAll ssa("KaitHook");
 
-    is_proxy = target->IsProxyMethod();
-    if (target->IsIntrinsic()) {
-      target->SetNotIntrinsic();
+    for (HookRequest& r : reqs) {
+      if (!r.ok) continue;
+      ArtMethod* target = r.target;
+      ArtMethod* backup = r.backup;
+      if (target->IsIntrinsic()) {
+        target->SetNotIntrinsic();
+      }
+      target->SetDontCompile();
+      target->ClearPreCompiled();
+
+      // Snapshot original target state into backup (keeps its compiled/nterp entrypoint).
+      backup->CopyFrom(target, ptr_size);
+
+      // Clear nterp fast-path flags so nterp dispatches via quick entrypoint -> trampoline.
+      target->SetAccessFlags(ArtMethod::ClearNterpFastPathFlags(target->GetAccessFlags()));
+
+      // Non-static backups stay private so invocation never re-dispatches through target's
+      // vtable slot.
+      if (!backup->IsStatic()) {
+        uint32_t bflags = backup->GetAccessFlags();
+        bflags &= ~(kAccPublic | kAccProtected);
+        bflags |= kAccPrivate;
+        backup->SetAccessFlags(bflags);
+      }
+      backup->SetDontCompile();
+      backup->ClearPreCompiled();
+
+      TableInsertLocked(target, r.hook);
     }
-    target->SetDontCompile();
-    target->ClearPreCompiled();
 
-    // Snapshot original target state into backup (preserving its original compiled/nterp entrypoint).
-    backup->CopyFrom(target, ptr_size);
-
-    // Clear nterp fast-path flags on target so nterp dispatches via quick entrypoint -> trampoline.
-    target->SetAccessFlags(ArtMethod::ClearNterpFastPathFlags(target->GetAccessFlags()));
-
-    // Backup must stay private when non-static so direct/reflective invocation never re-dispatches
-    // virtually through target's vtable slot.
-    if (!backup->IsStatic()) {
-      uint32_t bflags = backup->GetAccessFlags();
-      bflags &= ~(kAccPublic | kAccProtected);
-      bflags |= kAccPrivate;
-      backup->SetAccessFlags(bflags);
-    }
-    backup->SetDontCompile();
-    backup->ClearPreCompiled();
-
-    TableInsertLocked(target, hook);
     {
       std::lock_guard<std::mutex> lock(g_state_mutex);
-      g_hook_records.emplace(target, HookRecord{hook, backup});
+      for (const HookRequest& r : reqs) {
+        if (r.ok) g_hook_records.emplace(r.target, HookRecord{r.hook, r.backup});
+      }
+      PublishMetaLocked();
+      ReclaimRetiredMetaLocked();
     }
 
-    target->SetEntryPointFromQuickCompiledCodePtrSize(kait_trampoline, ptr_size);
-
-    // Move JIT tracking from target to backup so JIT GC keeps backup's compiled code alive.
-    if (jit::Jit* jit = runtime->GetJit(); jit != nullptr && !is_proxy) {
-      jit->GetCodeCache()->MoveObsoleteMethod(target, backup);
+    for (const HookRequest& r : reqs) {
+      if (!r.ok) continue;
+      r.target->SetEntryPointFromQuickCompiledCodePtrSize(kait_trampoline, ptr_size);
+      ++hooked;
+      // JIT GC must keep backup's compiled code alive.
+      if (jit != nullptr && !r.target->IsProxyMethod()) {
+        jit->GetCodeCache()->MoveObsoleteMethod(r.target, r.backup);
+        jit_targets.push_back(r.target);
+      }
     }
   }
 
-  // Selectively deoptimize any already-JIT-compiled caller that inlined `target`.
-  if (jit::Jit* jit = runtime->GetJit(); jit != nullptr && !is_proxy) {
+  // Deoptimize already-JIT-compiled callers that inlined any target.
+  if (jit != nullptr && !jit_targets.empty()) {
     ScopedObjectAccess soa(env);
-    jit->GetCodeCache()->DeoptimizeCallersInlining(self, target);
+    jit->GetCodeCache()->DeoptimizeCallersInlining(self, jit_targets);
   }
+  return hooked;
+}
 
-  return JNI_TRUE;
+bool DecodeHookRequest(ScopedObjectAccess& soa, jobject t, jobject h, jobject b, HookRequest* out)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  out->target = DecodeExecutable(soa, t);
+  out->hook = DecodeExecutable(soa, h);
+  out->backup = DecodeExecutable(soa, b);
+  out->ok = out->target != nullptr && out->hook != nullptr && out->backup != nullptr &&
+            !out->target->IsAbstract();
+  return out->ok;
+}
+
+jboolean KaitHookMethod(JNIEnv* env, jobject target_exec, jobject hook_exec, jobject backup_exec) {
+  if (target_exec == nullptr || hook_exec == nullptr || backup_exec == nullptr) {
+    return JNI_FALSE;
+  }
+  std::vector<HookRequest> reqs(1);
+  {
+    ScopedObjectAccess soa(env);
+    if (!DecodeHookRequest(soa, target_exec, hook_exec, backup_exec, &reqs[0])) {
+      return JNI_FALSE;
+    }
+  }
+  return HookBatch(env, reqs) == 1 ? JNI_TRUE : JNI_FALSE;
+}
+
+jint KaitHookMethods(JNIEnv* env, jobjectArray targets, jobjectArray hooks,
+                     jobjectArray backups, jbooleanArray results) {
+  if (targets == nullptr || hooks == nullptr || backups == nullptr) return 0;
+  const jsize n = env->GetArrayLength(targets);
+  if (n <= 0 || env->GetArrayLength(hooks) != n || env->GetArrayLength(backups) != n ||
+      (results != nullptr && env->GetArrayLength(results) != n)) {
+    return 0;
+  }
+  std::vector<jobject> refs(static_cast<size_t>(n) * 3);
+  for (jsize i = 0; i < n; ++i) {
+    refs[i * 3] = env->GetObjectArrayElement(targets, i);
+    refs[i * 3 + 1] = env->GetObjectArrayElement(hooks, i);
+    refs[i * 3 + 2] = env->GetObjectArrayElement(backups, i);
+  }
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    for (jobject r : refs) if (r != nullptr) env->DeleteLocalRef(r);
+    return 0;
+  }
+  std::vector<HookRequest> reqs(n);
+  {
+    ScopedObjectAccess soa(env);
+    for (jsize i = 0; i < n; ++i) {
+      DecodeHookRequest(soa, refs[i * 3], refs[i * 3 + 1], refs[i * 3 + 2], &reqs[i]);
+    }
+  }
+  for (jobject r : refs) if (r != nullptr) env->DeleteLocalRef(r);
+
+  const jint hooked = HookBatch(env, reqs);
+  if (results != nullptr) {
+    std::vector<jboolean> flags(n);
+    for (jsize i = 0; i < n; ++i) flags[i] = reqs[i].ok ? JNI_TRUE : JNI_FALSE;
+    env->SetBooleanArrayRegion(results, 0, n, flags.data());
+  }
+  return hooked;
 }
 
 jboolean KaitUnhookMethod(JNIEnv* env, jobject target_exec, jobject backup_exec) {
@@ -255,6 +396,8 @@ jboolean KaitUnhookMethod(JNIEnv* env, jobject target_exec, jobject backup_exec)
     if (g_hook_records.erase(target) == 0) {
       return JNI_FALSE;
     }
+    PublishMetaLocked();
+    ReclaimRetiredMetaLocked();
   }
 
   TableRemoveLocked(target);
@@ -286,6 +429,7 @@ jboolean KaitDeoptimizeMethod(JNIEnv* env, jobject exec) {
       effective = it->second.backup;
       g_deopt_methods.insert(effective);
     }
+    PublishMetaLocked();
   }
 
   if (effective->IsNative() || effective->IsAbstract()) {
@@ -427,6 +571,7 @@ const KaitArtOps g_kait_ops = {
     .get_method_shorty = &KaitGetMethodShorty,
     .get_art_method_ptr = &KaitGetArtMethodPtr,
     .is_proxy_method = &KaitIsProxyMethod,
+    .hook_methods = &KaitHookMethods,
 };
 
 jint KaitGetEnvHook(JavaVMExt* /*vm*/, void** env, jint version) {
@@ -457,56 +602,36 @@ void ActivateKait(Runtime* runtime) {
   }
 }
 
-bool IsKaitActive() {
-  return g_kait_active.load(std::memory_order_relaxed);
-}
-
 bool IsKaitHooked(ArtMethod* method) {
   if (!IsKaitActive() || method == nullptr) return false;
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  return g_hook_records.find(method) != g_hook_records.end();
+  const MetaEntry* e = FindMeta(method);
+  return e != nullptr && (e->flags & kMetaHooked) != 0;
 }
 
 bool IsKaitHookedOrDeoptimized(ArtMethod* method) {
   if (!IsKaitActive() || method == nullptr) return false;
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  return g_hook_records.find(method) != g_hook_records.end() ||
-         g_deopt_methods.find(method) != g_deopt_methods.end();
+  return FindMeta(method) != nullptr;
 }
 
 ArtMethod* ResolveKaitBackupOrSelf(ArtMethod* method) {
   if (!IsKaitActive() || method == nullptr) return method;
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  auto it = g_hook_records.find(method);
-  return it != g_hook_records.end() ? it->second.backup : method;
+  const MetaEntry* e = FindMeta(method);
+  return (e != nullptr && (e->flags & kMetaHooked) != 0) ? e->backup : method;
 }
 
 bool RedirectKaitEntryPointUpdate(ArtMethod** method, const void* new_code) {
   if (!IsKaitActive() || method == nullptr || *method == nullptr) return true;
-  ArtMethod* m = *method;
-  ArtMethod* backup = nullptr;
-  bool is_deopt = false;
-  bool backup_deopt = false;
-  {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
-    is_deopt = g_deopt_methods.find(m) != g_deopt_methods.end();
-    auto it = g_hook_records.find(m);
-    if (it != g_hook_records.end()) {
-      backup = it->second.backup;
-      backup_deopt = g_deopt_methods.find(backup) != g_deopt_methods.end();
-    }
-  }
-  if (backup != nullptr) {
-    if (backup_deopt && new_code != GetQuickToInterpreterBridge()) {
+  const MetaEntry* e = FindMeta(*method);
+  if (e == nullptr) return true;
+  if ((e->flags & kMetaHooked) != 0) {
+    const MetaEntry* b = FindMeta(e->backup);
+    if (b != nullptr && (b->flags & kMetaDeopt) != 0 && new_code != GetQuickToInterpreterBridge()) {
       return false;
     }
-    *method = backup;
+    *method = e->backup;
     return true;
   }
-  if (is_deopt && new_code != GetQuickToInterpreterBridge()) {
-    return false;
-  }
-  return true;
+  return !((e->flags & kMetaDeopt) != 0 && new_code != GetQuickToInterpreterBridge());
 }
 
 }  // namespace yasvara
