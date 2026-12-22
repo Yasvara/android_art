@@ -27,7 +27,7 @@ namespace yasvara {
 // Ignored unless ActivateKait() was invoked for a YASVARA_KAIT-flagged process,
 // and sealed after the first successful claim so application code can never probe it.
 static constexpr jint kKaitOpsMagic = 0x594B4149;  // 'YKAI'
-static constexpr uint32_t kKaitOpsAbiVersion = 2;
+static constexpr uint32_t kKaitOpsAbiVersion = 3;
 
 // Zygote runtime flag consumed in ZygoteHooks_nativePostForkChild.
 // Matches com.android.internal.os.Zygote.YASVARA_KAIT.
@@ -74,6 +74,16 @@ struct KaitArtOps {
   // caller scan. `results` (may be null) gets one flag per entry. Returns the number hooked.
   jint (*hook_methods)(JNIEnv* env, jobjectArray targets, jobjectArray hooks,
                        jobjectArray backups, jbooleanArray results);
+
+  // ABI 3: @FastNative zero-reflection direct backup invokers (skip Executable decode,
+  // access checks, vtable lookup, and InvocationTargetException wrapping).
+  jobject (*invoke_backup0)(JNIEnv* env, jclass cls, jlong backup_ptr, jobject receiver);
+  jobject (*invoke_backup1)(JNIEnv* env, jclass cls, jlong backup_ptr, jobject receiver,
+                            jobject a0);
+  jobject (*invoke_backup2)(JNIEnv* env, jclass cls, jlong backup_ptr, jobject receiver,
+                            jobject a0, jobject a1);
+  jobject (*invoke_backup)(JNIEnv* env, jclass cls, jlong backup_ptr, jobject receiver,
+                           jobjectArray args);
 };
 
 // Activates Kait inside this child process after Zygote fork and registers the

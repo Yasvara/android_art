@@ -1,0 +1,19 @@
+[package]
+name = "yasvara_gc_trigger_rs"
+version = "2.0.0"
+edition = "2021"
+
+[lib]
+name = "yasvara_gc_trigger_rs"
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = ["std"]
+std = []
+standalone = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

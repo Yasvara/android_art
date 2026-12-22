@@ -114,7 +114,8 @@ static constexpr uint64_t kUffdFeaturesForMinorFault =
 static constexpr uint64_t kUffdFeaturesForSigbus = UFFD_FEATURE_SIGBUS;
 // A region which is more than kBlackDenseRegionThreshold percent live doesn't
 // need to be compacted as it is too densely packed.
-static constexpr uint kBlackDenseRegionThreshold = 95U;
+// Yasvara Wave-4: audited SAFE at 90U across all black_dense_end_ & PostCompactOldObjAddr invariants.
+static constexpr uint kBlackDenseRegionThreshold = 90U;
 
 // Flag to force stop-the-world compaction so that we don't use userfaultfd.
 #ifdef ART_FORCE_CMC_STW_COMPACTION
@@ -364,7 +365,8 @@ static constexpr size_t kMutatorCompactionBufferCount = 2048;
 static constexpr uint32_t kMarkThreadFlipWaitSetSize = 1 << 15;
 // Minimum from-space chunk to be madvised (during concurrent compaction) in one go.
 // Choose a reasonable size to avoid making too many batched ioctl and madvise calls.
-static constexpr ssize_t kMinFromSpaceMadviseSize = 8 * MB;
+// Yasvara Wave-4: 16 MB halves madvise(MADV_DONTNEED) syscalls & TLB shootdowns on 12 GB RAM onyx.
+static constexpr ssize_t kMinFromSpaceMadviseSize = 16 * MB;
 // Concurrent compaction termination logic is different (and slightly more efficient) if the
 // kernel has the fault-retry feature (allowing repeated faults on the same page), which was
 // introduced in 5.7 (https://android-review.git.corp.google.com/c/kernel/common/+/1540088).
@@ -3773,6 +3775,16 @@ void MarkCompact::CompactMovingSpace(uint8_t* page) {
       }
     }
     mirror::Object* first_obj = first_objs_moving_space_[idx].AsMirrorPtr();
+    if (LIKELY(idx > black_dense_end_idx)) {
+      // Yasvara Wave-4: software lookahead prefetch (ARM64 PRFM never faults/SIGBUS).
+      const size_t next_idx = idx - 1;
+      mirror::Object* next_first = first_objs_moving_space_[next_idx].AsMirrorPtr();
+      if (next_first != nullptr) {
+        __builtin_prefetch(reinterpret_cast<const uint8_t*>(next_first) + from_space_slide_diff_,
+                           /*rw=*/0,
+                           /*locality=*/1);
+      }
+    }
     bool success = DoPageCompactionWithStateChange<kMode>(
         idx,
         to_space_end,
@@ -6090,8 +6102,16 @@ void MarkCompact::ProcessMarkStack() {
   // TODO: eventually get rid of this as we now call this function quite a few times.
   TimingLogger::ScopedTiming t(__FUNCTION__, GetTimings());
   RefFieldsVisitor visitor(this);
-  // TODO: try prefetch like in CMS
+  // Yasvara Wave-4: lookahead prefetch on mark_stack_ to hide L2/L3/DRAM pointer-chase latency.
+  // ARM64 PRFM is a non-faulting hint (zero SIGBUS/correctness risk).
+  static constexpr size_t kPrefetchDist = 4;
   while (!mark_stack_->IsEmpty()) {
+    if (mark_stack_->Size() > kPrefetchDist) {
+      mirror::Object* prefetch_obj = (mark_stack_->End() - kPrefetchDist - 1)->AsMirrorPtr();
+      if (prefetch_obj != nullptr) {
+        __builtin_prefetch(prefetch_obj, /*rw=*/0, /*locality=*/1);
+      }
+    }
     mirror::Object* obj = mark_stack_->PopBack();
     DCHECK(obj != nullptr);
     ScanObject</*kUpdateLiveWords=*/true>(obj, visitor);

@@ -867,6 +867,7 @@ class CodeGeneratorARM64 : public CodeGenerator {
   }
 
   bool ShouldUseLSE() const;
+  bool ShouldUseRCPC() const;
 
   size_t GetSlowPathFPWidth() const override {
     return GetGraph()->HasSIMD()
@@ -976,7 +977,8 @@ class CodeGeneratorARM64 : public CodeGenerator {
                    DataType::Type type,
                    vixl::aarch64::CPURegister dst,
                    const vixl::aarch64::MemOperand& src,
-                   bool needs_null_check);
+                   bool needs_null_check,
+                   bool is_seq_cst = true);
   void StoreRelease(HInstruction* instruction,
                     DataType::Type type,
                     vixl::aarch64::CPURegister src,
@@ -1200,7 +1202,8 @@ class CodeGeneratorARM64 : public CodeGenerator {
                                              vixl::aarch64::Register obj,
                                              const vixl::aarch64::MemOperand& src,
                                              bool needs_null_check,
-                                             bool use_load_acquire);
+                                             bool use_load_acquire,
+                                             bool is_seq_cst = true);
   // Fast path implementation of ReadBarrier::Barrier for a heap
   // reference field load when Baker's read barriers are used.
   void GenerateFieldLoadWithBakerReadBarrier(HInstruction* instruction,
@@ -1209,7 +1212,8 @@ class CodeGeneratorARM64 : public CodeGenerator {
                                              uint32_t offset,
                                              Location maybe_temp,
                                              bool needs_null_check,
-                                             bool use_load_acquire);
+                                             bool use_load_acquire,
+                                             bool is_seq_cst = true);
   // Fast path implementation of ReadBarrier::Barrier for a heap
   // reference array load when Baker's read barriers are used.
   void GenerateArrayLoadWithBakerReadBarrier(HArrayGet* instruction,

@@ -62,6 +62,9 @@ Arm64Assembler::Arm64Assembler(ArenaAllocator* allocator,
     if (art_features->HasLSE()) {
       features->Combine(vixl::CPUFeatures::kAtomics);
     }
+    if (art_features->HasRCPC()) {
+      features->Combine(vixl::CPUFeatures::kRCpc);
+    }
     if (art_features->HasSVE()) {
       features->Combine(vixl::CPUFeatures::kSVE);
     }

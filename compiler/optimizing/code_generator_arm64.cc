@@ -1320,6 +1320,10 @@ bool CodeGeneratorARM64::ShouldUseLSE() const {
   return GetInstructionSetFeatures().HasLSE();
 }
 
+bool CodeGeneratorARM64::ShouldUseRCPC() const {
+  return GetInstructionSetFeatures().HasRCPC();
+}
+
 size_t CodeGeneratorARM64::GetSIMDRegisterWidth() const {
   return SupportsPredicatedSIMD()
       ? GetInstructionSetFeatures().GetSVEVectorLength() / kBitsPerByte
@@ -1863,6 +1867,15 @@ CPURegList CodeGeneratorARM64::GetFramePreservedFPRegisters() const {
 }
 
 void CodeGeneratorARM64::Bind(HBasicBlock* block) {
+  if (block->IsLoopHeader() &&
+      !GetInstructionSetFeatures().NeedsInstructionScheduling()) {
+    // Align hot loop headers to a 16-byte fetch boundary on wide OoO cores
+    // (Cortex-A720/X4) to avoid split instruction fetch/decode bubbles.
+    vixl::aarch64::MacroAssembler* masm = GetVIXLAssembler();
+    while ((masm->GetCursorOffset() & 0xf) != 0) {
+      masm->Nop();
+    }
+  }
   __ Bind(GetLabelOf(block));
 }
 
@@ -2229,13 +2242,18 @@ void CodeGeneratorARM64::LoadAcquire(HInstruction* instruction,
                                      DataType::Type type,
                                      CPURegister dst,
                                      const MemOperand& src,
-                                     bool needs_null_check) {
+                                     bool needs_null_check,
+                                     bool is_seq_cst) {
   MacroAssembler* masm = GetVIXLAssembler();
   UseScratchRegisterScope temps(masm);
   Register temp_base = temps.AcquireX();
 
   DCHECK(!src.IsPreIndex());
   DCHECK(!src.IsPostIndex());
+
+  // Use ARMv8.3-A LDAPR (Release-Consistent processor-consistent) strictly for
+  // acquire-only loads (`!is_seq_cst`), never for volatile/seq_cst loads.
+  const bool use_rcpc = !is_seq_cst && ShouldUseRCPC();
 
   // TODO(vixl): Let the MacroAssembler handle MemOperand.
   __ Add(temp_base, src.GetBaseRegister(), OperandFromMemOperand(src));
@@ -2248,7 +2266,11 @@ void CodeGeneratorARM64::LoadAcquire(HInstruction* instruction,
       case DataType::Type::kInt8:
         {
           ExactAssemblyScope eas(masm, kInstructionSize, CodeBufferCheckScope::kExactSize);
-          __ ldarb(Register(dst), base);
+          if (use_rcpc) {
+            __ ldaprb(Register(dst), base);
+          } else {
+            __ ldarb(Register(dst), base);
+          }
           if (needs_null_check) {
             MaybeRecordImplicitNullCheck(instruction);
           }
@@ -2261,7 +2283,11 @@ void CodeGeneratorARM64::LoadAcquire(HInstruction* instruction,
       case DataType::Type::kInt16:
         {
           ExactAssemblyScope eas(masm, kInstructionSize, CodeBufferCheckScope::kExactSize);
-          __ ldarh(Register(dst), base);
+          if (use_rcpc) {
+            __ ldaprh(Register(dst), base);
+          } else {
+            __ ldarh(Register(dst), base);
+          }
           if (needs_null_check) {
             MaybeRecordImplicitNullCheck(instruction);
           }
@@ -2276,7 +2302,11 @@ void CodeGeneratorARM64::LoadAcquire(HInstruction* instruction,
         DCHECK_EQ(dst.Is64Bits(), DataType::Is64BitType(type));
         {
           ExactAssemblyScope eas(masm, kInstructionSize, CodeBufferCheckScope::kExactSize);
-          __ ldar(Register(dst), base);
+          if (use_rcpc) {
+            __ ldapr(Register(dst), base);
+          } else {
+            __ ldar(Register(dst), base);
+          }
           if (needs_null_check) {
             MaybeRecordImplicitNullCheck(instruction);
           }
@@ -2290,7 +2320,11 @@ void CodeGeneratorARM64::LoadAcquire(HInstruction* instruction,
         Register temp = dst.Is64Bits() ? temps.AcquireX() : temps.AcquireW();
         {
           ExactAssemblyScope eas(masm, kInstructionSize, CodeBufferCheckScope::kExactSize);
-          __ ldar(temp, base);
+          if (use_rcpc) {
+            __ ldapr(temp, base);
+          } else {
+            __ ldar(temp, base);
+          }
           if (needs_null_check) {
             MaybeRecordImplicitNullCheck(instruction);
           }
@@ -7563,7 +7597,8 @@ void CodeGeneratorARM64::GenerateFieldLoadWithBakerReadBarrier(HInstruction* ins
                                                                vixl::aarch64::Register obj,
                                                                const vixl::aarch64::MemOperand& src,
                                                                bool needs_null_check,
-                                                               bool use_load_acquire) {
+                                                               bool use_load_acquire,
+                                                               bool is_seq_cst) {
   DCHECK(EmitBakerReadBarrier());
 
   // Query `art::Thread::Current()->GetIsGcMarking()` (stored in the
@@ -7610,7 +7645,11 @@ void CodeGeneratorARM64::GenerateFieldLoadWithBakerReadBarrier(HInstruction* ins
     Register ref_reg = RegisterFrom(ref, DataType::Type::kReference);
     if (use_load_acquire) {
       DCHECK_EQ(src.GetOffset(), 0);
-      __ ldar(ref_reg, src);
+      if (!is_seq_cst && ShouldUseRCPC()) {
+        __ ldapr(ref_reg, src);
+      } else {
+        __ ldar(ref_reg, src);
+      }
     } else {
       __ ldr(ref_reg, src);
     }
@@ -7633,7 +7672,8 @@ void CodeGeneratorARM64::GenerateFieldLoadWithBakerReadBarrier(HInstruction* ins
                                                                uint32_t offset,
                                                                Location maybe_temp,
                                                                bool needs_null_check,
-                                                               bool use_load_acquire) {
+                                                               bool use_load_acquire,
+                                                               bool is_seq_cst) {
   DCHECK_ALIGNED(offset, sizeof(mirror::HeapReference<mirror::Object>));
   Register base = obj;
   if (use_load_acquire) {
@@ -7650,7 +7690,7 @@ void CodeGeneratorARM64::GenerateFieldLoadWithBakerReadBarrier(HInstruction* ins
   }
   MemOperand src(base.X(), offset);
   GenerateFieldLoadWithBakerReadBarrier(
-      instruction, ref, obj, src, needs_null_check, use_load_acquire);
+      instruction, ref, obj, src, needs_null_check, use_load_acquire, is_seq_cst);
 }
 
 void CodeGeneratorARM64::GenerateArrayLoadWithBakerReadBarrier(HArrayGet* instruction,

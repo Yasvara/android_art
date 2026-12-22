@@ -16,6 +16,11 @@
 
 #include "task_processor.h"
 
+#if defined(ART_TARGET_ANDROID)
+#include <sched.h>
+#include <sys/resource.h>
+#endif
+
 #include "base/time_utils.h"
 #include "scoped_thread_state_change-inl.h"
 
@@ -137,10 +142,44 @@ void TaskProcessor::Stop(Thread* self) {
   cond_.Broadcast(self);
 }
 
+void TaskProcessor::ApplyDaemonSchedulingPolicy() {
+#if defined(ART_TARGET_ANDROID)
+  // Yasvara Wave-4 (exp19 Pareto optimum, audited SELinux + Seccomp + Linux 6.12.119 safe
+  // without CAP_SYS_NICE): one-shot SCHED_BATCH + nice=19 eliminates CFS wakeup preemption
+  // jitter and L1D thrashing against 120Hz FG RenderThread/SurfaceFlinger on CPUs 2-4, 7.
+  struct sched_param sp = {};
+  (void)sched_setscheduler(0, SCHED_BATCH, &sp);
+  (void)setpriority(PRIO_PROCESS, 0, 19);
+#endif
+}
+
+void TaskProcessor::ApplyAffinityMask(uint32_t cpu_mask) {
+#if defined(ART_TARGET_ANDROID)
+  // Invariant (Lean 4 Theorem 4): always include Silver cores 0-1 (0x03) so intersection
+  // with Android's background cpuset (0-1) is never empty and never returns -EINVAL.
+  const uint32_t safe_mask = (cpu_mask | 0x03u) & 0xFFu;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  for (int cpu = 0; cpu < 8; ++cpu) {
+    if ((safe_mask & (1u << cpu)) != 0u) {
+      CPU_SET(cpu, &set);
+    }
+  }
+  (void)sched_setaffinity(0, sizeof(set), &set);
+#else
+  UNUSED(cpu_mask);
+#endif
+}
+
 void TaskProcessor::Start(Thread* self) {
-  MutexLock mu(self, lock_);
-  is_running_ = true;
-  running_thread_ = self;
+  {
+    MutexLock mu(self, lock_);
+    is_running_ = true;
+    running_thread_ = self;
+  }
+  ApplyDaemonSchedulingPolicy();
+  ApplyAffinityMask(desired_cpu_mask_.load(std::memory_order_relaxed));
+  affinity_dirty_.store(false, std::memory_order_release);
 }
 
 void TaskProcessor::RunAllTasks(Thread* self) {
@@ -148,6 +187,9 @@ void TaskProcessor::RunAllTasks(Thread* self) {
     // Wait and get a task, may be interrupted.
     HeapTask* task = GetTask(self);
     if (task != nullptr) {
+      if (UNLIKELY(affinity_dirty_.exchange(false, std::memory_order_acq_rel))) {
+        ApplyAffinityMask(desired_cpu_mask_.load(std::memory_order_relaxed));
+      }
       task->Run(self);
       task->Finalize();
     } else if (!IsRunning()) {

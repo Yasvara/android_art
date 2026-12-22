@@ -21,10 +21,12 @@
 #include "base/scoped_arena_allocator.h"
 #include "base/scoped_arena_containers.h"
 #include "data_type-inl.h"
+#include "driver/compiler_options.h"
 #include "optimizing/load_store_analysis.h"
 #include "prepare_for_register_allocation.h"
 
 #ifdef ART_ENABLE_CODEGEN_arm64
+#include "arch/arm64/instruction_set_features_arm64.h"
 #include "scheduler_arm64.h"
 #endif
 
@@ -797,6 +799,14 @@ bool HInstructionScheduling::Run(bool only_optimize_loop_blocks,
   switch (instruction_set_) {
 #ifdef ART_ENABLE_CODEGEN_arm64
     case InstructionSet::kArm64: {
+      if (!schedule_randomly &&
+          codegen_ != nullptr &&
+          !codegen_->GetCompilerOptions()
+               .GetInstructionSetFeatures()
+               ->AsArm64InstructionSetFeatures()
+               ->NeedsInstructionScheduling()) {
+        return false;
+      }
       arm64::HSchedulerARM64 scheduler(selector);
       scheduler.SetOnlyOptimizeLoopBlocks(only_optimize_loop_blocks);
       scheduler.Schedule(graph_);

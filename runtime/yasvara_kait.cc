@@ -20,6 +20,7 @@
 #include "art_method-inl.h"
 #include "base/bit_utils.h"
 #include "class_linker.h"
+#include "common_throws.h"
 #include "dex/dex_file.h"
 #include "dex/modifiers.h"
 #include "entrypoints/runtime_asm_entrypoints.h"
@@ -30,12 +31,17 @@
 #include "jit/jit_code_cache.h"
 #include "jni/java_vm_ext.h"
 #include "jni/jni_internal.h"
+#include "jvalue-inl.h"
 #include "mirror/class-inl.h"
 #include "mirror/executable-inl.h"
 #include "mirror/field-inl.h"
 #include "mirror/object-inl.h"
+#include "mirror/object_array-inl.h"
+#include "reflection.h"
 #include "runtime.h"
+#include "native/scoped_fast_native_object_access-inl.h"
 #include "scoped_thread_state_change-inl.h"
+#include "stack.h"
 #include "thread_list.h"
 
 extern "C" {
@@ -489,7 +495,11 @@ jboolean KaitMakeClassInheritable(JNIEnv* env, jclass clazz) {
         flags |= kAccProtected;
       }
       m.SetAccessFlags(flags);
-    } else if (!m.IsStatic() && (flags & kAccFinal) != 0) {
+    } else if (!m.IsStatic() && (flags & kAccFinal) != 0 &&
+               !m.IsFinalMethodWithoutVTableEntry()) {
+      // Android 17 QPR2 omits final virtual methods from the vtable (kVTableIndexNonOverridable)
+      // and relies on IsFinal() to devirtualize invoke-virtual in NterpGetMethod. Stripping
+      // kAccFinal on a vtable-less method triggers OOB vtable[0xFFFF] dispatch.
       m.SetAccessFlags(flags & ~kAccFinal);
     }
   }
@@ -558,6 +568,216 @@ jboolean KaitIsProxyMethod(JNIEnv* env, jobject exec) {
   return (method != nullptr && method->IsProxyMethod()) ? JNI_TRUE : JNI_FALSE;
 }
 
+ALWAYS_INLINE bool AppendBackupArg(char shorty_ch,
+                                   ObjPtr<mirror::Object> obj,
+                                   uint32_t* buf,
+                                   uint32_t* idx)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  if (shorty_ch == 'L') {
+    buf[(*idx)++] = StackReference<mirror::Object>::FromMirrorPtr(obj.Ptr()).AsVRegValue();
+    return true;
+  }
+  ObjPtr<mirror::Class> prim_cls =
+      Runtime::Current()->GetClassLinker()->FindPrimitiveClass(shorty_ch);
+  JValue unboxed;
+  if (UNLIKELY(!UnboxPrimitiveForResult(obj, prim_cls, &unboxed))) {
+    return false;
+  }
+  if (shorty_ch == 'J' || shorty_ch == 'D') {
+    const uint64_t w = static_cast<uint64_t>(unboxed.GetJ());
+    buf[(*idx)++] = static_cast<uint32_t>(w);
+    buf[(*idx)++] = static_cast<uint32_t>(w >> 32);
+  } else {
+    buf[(*idx)++] = static_cast<uint32_t>(unboxed.GetI());
+  }
+  return true;
+}
+
+ALWAYS_INLINE jobject FinishBackupInvoke(const ScopedFastNativeObjectAccess& soa,
+                                         ArtMethod* m,
+                                         const char* shorty,
+                                         uint32_t* arg_buf,
+                                         uint32_t idx)
+    REQUIRES_SHARED(Locks::mutator_lock_) {
+  JValue result;
+  m->Invoke(soa.Self(), arg_buf, idx * sizeof(uint32_t), &result, shorty);
+  if (UNLIKELY(soa.Self()->IsExceptionPending())) {
+    return nullptr;
+  }
+  const char ret = shorty[0];
+  if (ret == 'V') {
+    return nullptr;
+  }
+  if (ret == 'L') {
+    return soa.AddLocalReference<jobject>(result.GetL());
+  }
+  return soa.AddLocalReference<jobject>(BoxPrimitive(Primitive::GetType(ret), result));
+}
+
+NO_STACK_PROTECTOR
+jobject KaitInvokeBackup0(JNIEnv* env, jclass /*cls*/, jlong backup_ptr, jobject java_receiver) {
+  ScopedFastNativeObjectAccess soa(env);
+  if (UNLIKELY(__builtin_frame_address(0) < soa.Self()->GetStackEndForInterpreter(true))) {
+    ThrowStackOverflowError<kNativeStackType>(soa.Self());
+    return nullptr;
+  }
+  auto* m = reinterpret_cast<ArtMethod*>(static_cast<uintptr_t>(backup_ptr));
+  if (UNLIKELY(m == nullptr)) {
+    ThrowNullPointerException("null backup ArtMethod");
+    return nullptr;
+  }
+  uint32_t shorty_len = 0;
+  const char* shorty = m->GetInterfaceMethodIfProxy(kRuntimePointerSize)->GetShorty(&shorty_len);
+  if (UNLIKELY(shorty_len != 1)) {
+    ThrowIllegalArgumentException("Wrong number of arguments");
+    return nullptr;
+  }
+  uint32_t arg_buf[2];
+  uint32_t idx = 0;
+  if (!m->IsStatic()) {
+    ObjPtr<mirror::Object> receiver = soa.Decode<mirror::Object>(java_receiver);
+    if (UNLIKELY(receiver == nullptr)) {
+      ThrowNullPointerException("null receiver");
+      return nullptr;
+    }
+    arg_buf[idx++] = StackReference<mirror::Object>::FromMirrorPtr(receiver.Ptr()).AsVRegValue();
+  }
+  return FinishBackupInvoke(soa, m, shorty, arg_buf, idx);
+}
+
+NO_STACK_PROTECTOR
+jobject KaitInvokeBackup1(JNIEnv* env,
+                          jclass /*cls*/,
+                          jlong backup_ptr,
+                          jobject java_receiver,
+                          jobject java_a0) {
+  ScopedFastNativeObjectAccess soa(env);
+  if (UNLIKELY(__builtin_frame_address(0) < soa.Self()->GetStackEndForInterpreter(true))) {
+    ThrowStackOverflowError<kNativeStackType>(soa.Self());
+    return nullptr;
+  }
+  auto* m = reinterpret_cast<ArtMethod*>(static_cast<uintptr_t>(backup_ptr));
+  if (UNLIKELY(m == nullptr)) {
+    ThrowNullPointerException("null backup ArtMethod");
+    return nullptr;
+  }
+  uint32_t shorty_len = 0;
+  const char* shorty = m->GetInterfaceMethodIfProxy(kRuntimePointerSize)->GetShorty(&shorty_len);
+  if (UNLIKELY(shorty_len != 2)) {
+    ThrowIllegalArgumentException("Wrong number of arguments");
+    return nullptr;
+  }
+  uint32_t arg_buf[4];
+  uint32_t idx = 0;
+  if (!m->IsStatic()) {
+    ObjPtr<mirror::Object> receiver = soa.Decode<mirror::Object>(java_receiver);
+    if (UNLIKELY(receiver == nullptr)) {
+      ThrowNullPointerException("null receiver");
+      return nullptr;
+    }
+    arg_buf[idx++] = StackReference<mirror::Object>::FromMirrorPtr(receiver.Ptr()).AsVRegValue();
+  }
+  if (UNLIKELY(!AppendBackupArg(shorty[1], soa.Decode<mirror::Object>(java_a0), arg_buf, &idx))) {
+    return nullptr;
+  }
+  return FinishBackupInvoke(soa, m, shorty, arg_buf, idx);
+}
+
+NO_STACK_PROTECTOR
+jobject KaitInvokeBackup2(JNIEnv* env,
+                          jclass /*cls*/,
+                          jlong backup_ptr,
+                          jobject java_receiver,
+                          jobject java_a0,
+                          jobject java_a1) {
+  ScopedFastNativeObjectAccess soa(env);
+  if (UNLIKELY(__builtin_frame_address(0) < soa.Self()->GetStackEndForInterpreter(true))) {
+    ThrowStackOverflowError<kNativeStackType>(soa.Self());
+    return nullptr;
+  }
+  auto* m = reinterpret_cast<ArtMethod*>(static_cast<uintptr_t>(backup_ptr));
+  if (UNLIKELY(m == nullptr)) {
+    ThrowNullPointerException("null backup ArtMethod");
+    return nullptr;
+  }
+  uint32_t shorty_len = 0;
+  const char* shorty = m->GetInterfaceMethodIfProxy(kRuntimePointerSize)->GetShorty(&shorty_len);
+  if (UNLIKELY(shorty_len != 3)) {
+    ThrowIllegalArgumentException("Wrong number of arguments");
+    return nullptr;
+  }
+  uint32_t arg_buf[6];
+  uint32_t idx = 0;
+  if (!m->IsStatic()) {
+    ObjPtr<mirror::Object> receiver = soa.Decode<mirror::Object>(java_receiver);
+    if (UNLIKELY(receiver == nullptr)) {
+      ThrowNullPointerException("null receiver");
+      return nullptr;
+    }
+    arg_buf[idx++] = StackReference<mirror::Object>::FromMirrorPtr(receiver.Ptr()).AsVRegValue();
+  }
+  if (UNLIKELY(!AppendBackupArg(shorty[1], soa.Decode<mirror::Object>(java_a0), arg_buf, &idx))) {
+    return nullptr;
+  }
+  if (UNLIKELY(!AppendBackupArg(shorty[2], soa.Decode<mirror::Object>(java_a1), arg_buf, &idx))) {
+    return nullptr;
+  }
+  return FinishBackupInvoke(soa, m, shorty, arg_buf, idx);
+}
+
+NO_STACK_PROTECTOR
+jobject KaitInvokeBackup(JNIEnv* env,
+                         jclass /*cls*/,
+                         jlong backup_ptr,
+                         jobject java_receiver,
+                         jobjectArray java_args) {
+  ScopedFastNativeObjectAccess soa(env);
+  if (UNLIKELY(__builtin_frame_address(0) < soa.Self()->GetStackEndForInterpreter(true))) {
+    ThrowStackOverflowError<kNativeStackType>(soa.Self());
+    return nullptr;
+  }
+  auto* m = reinterpret_cast<ArtMethod*>(static_cast<uintptr_t>(backup_ptr));
+  if (UNLIKELY(m == nullptr)) {
+    ThrowNullPointerException("null backup ArtMethod");
+    return nullptr;
+  }
+  uint32_t shorty_len = 0;
+  const char* shorty = m->GetInterfaceMethodIfProxy(kRuntimePointerSize)->GetShorty(&shorty_len);
+  const uint32_t num_params = shorty_len > 0 ? shorty_len - 1 : 0;
+  ObjPtr<mirror::ObjectArray<mirror::Object>> args =
+      soa.Decode<mirror::ObjectArray<mirror::Object>>(java_args);
+  const uint32_t provided = (args == nullptr) ? 0 : static_cast<uint32_t>(args->GetLength());
+  if (UNLIKELY(provided != num_params)) {
+    ThrowIllegalArgumentException("Wrong number of arguments");
+    return nullptr;
+  }
+
+  uint32_t stack_buf[32];
+  std::vector<uint32_t> heap_buf;
+  uint32_t* arg_buf = stack_buf;
+  const uint32_t max_slots = 1 + num_params * 2;
+  if (UNLIKELY(max_slots > 32)) {
+    heap_buf.resize(max_slots);
+    arg_buf = heap_buf.data();
+  }
+
+  uint32_t idx = 0;
+  if (!m->IsStatic()) {
+    ObjPtr<mirror::Object> receiver = soa.Decode<mirror::Object>(java_receiver);
+    if (UNLIKELY(receiver == nullptr)) {
+      ThrowNullPointerException("null receiver");
+      return nullptr;
+    }
+    arg_buf[idx++] = StackReference<mirror::Object>::FromMirrorPtr(receiver.Ptr()).AsVRegValue();
+  }
+  for (uint32_t i = 0; i < num_params; ++i) {
+    if (UNLIKELY(!AppendBackupArg(shorty[i + 1], args->GetWithoutChecks(i), arg_buf, &idx))) {
+      return nullptr;
+    }
+  }
+  return FinishBackupInvoke(soa, m, shorty, arg_buf, idx);
+}
+
 const KaitArtOps g_kait_ops = {
     .version = kKaitOpsAbiVersion,
     .reserved = 0,
@@ -572,6 +792,10 @@ const KaitArtOps g_kait_ops = {
     .get_art_method_ptr = &KaitGetArtMethodPtr,
     .is_proxy_method = &KaitIsProxyMethod,
     .hook_methods = &KaitHookMethods,
+    .invoke_backup0 = &KaitInvokeBackup0,
+    .invoke_backup1 = &KaitInvokeBackup1,
+    .invoke_backup2 = &KaitInvokeBackup2,
+    .invoke_backup = &KaitInvokeBackup,
 };
 
 jint KaitGetEnvHook(JavaVMExt* /*vm*/, void** env, jint version) {

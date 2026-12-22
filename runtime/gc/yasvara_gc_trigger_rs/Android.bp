@@ -1,0 +1,36 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara SOTA-Max v2 Time-Based GC Trigger (`#![no_std]` zero-alloc, zero-FPU Rust core)
+// Linked via `whole_static_libs` into `libart-runtime` (both `com.android.art` APEX and host `dex2oat`).
+// Omits custom `#[panic_handler]` so Soong merges cleanly into `generated_rust_staticlib`.
+
+package {
+    default_applicable_licenses: ["art_license"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_gc_trigger_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_gc_trigger_rs",
+    srcs: ["src/lib.rs"],
+    export_include_dirs: ["include"],
+    host_supported: true,
+    min_sdk_version: "31",
+    apex_available: [
+        "com.android.art",
+        "com.android.art.debug",
+        "test_broken_com.android.art",
+        "//apex_available:platform",
+    ],
+    visibility: ["//art:__subpackages__"],
+}
+
+rust_test_host {
+    name: "libyasvara_gc_trigger_rs_test",
+    crate_name: "yasvara_gc_trigger_rs",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    features: ["std"],
+    test_suites: ["general-tests"],
+}

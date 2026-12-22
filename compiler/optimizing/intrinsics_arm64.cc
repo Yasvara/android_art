@@ -848,7 +848,8 @@ static bool ReadBarrierNeedsTemp(bool is_volatile, HInvoke* invoke) {
 static void GenUnsafeGet(HInvoke* invoke,
                          DataType::Type type,
                          bool is_volatile,
-                         CodeGeneratorARM64* codegen) {
+                         CodeGeneratorARM64* codegen,
+                         bool is_seq_cst = true) {
   LocationSummary* locations = invoke->GetLocations();
   DCHECK((type == DataType::Type::kInt8) ||
          (type == DataType::Type::kInt32) ||
@@ -875,7 +876,8 @@ static void GenUnsafeGet(HInvoke* invoke,
                                                      offset,
                                                      maybe_temp,
                                                      /* needs_null_check= */ false,
-                                                     is_volatile);
+                                                     is_volatile,
+                                                     is_seq_cst);
     } else {
       Register temp = WRegisterFrom(locations->GetTemp(0));
       __ Add(temp, base, WRegisterFrom(offset_loc));  // Offset should not exceed 32 bits.
@@ -884,7 +886,8 @@ static void GenUnsafeGet(HInvoke* invoke,
                                                      base,
                                                      MemOperand(temp.X()),
                                                      /* needs_null_check= */ false,
-                                                     is_volatile);
+                                                     is_volatile,
+                                                     is_seq_cst);
     }
   } else {
     // Other cases.
@@ -895,7 +898,7 @@ static void GenUnsafeGet(HInvoke* invoke,
       mem_op = MemOperand(base.X(), XRegisterFrom(offset_loc));
     }
     if (is_volatile) {
-      codegen->LoadAcquire(invoke, type, trg, mem_op, /* needs_null_check= */ true);
+      codegen->LoadAcquire(invoke, type, trg, mem_op, /* needs_null_check= */ true, is_seq_cst);
     } else {
       codegen->Load(type, trg, mem_op);
     }
@@ -1062,7 +1065,8 @@ void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetVolatile(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ true, codegen_);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetAcquire(HInvoke* invoke) {
-  GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ true, codegen_);
+  GenUnsafeGet(invoke, DataType::Type::kInt32, /*is_volatile=*/ true, codegen_,
+               /*is_seq_cst=*/ false);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetLong(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt64, /*is_volatile=*/ false, codegen_);
@@ -1074,7 +1078,8 @@ void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetLongVolatile(HInvoke* invoke)
   GenUnsafeGet(invoke, DataType::Type::kInt64, /*is_volatile=*/ true, codegen_);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetLongAcquire(HInvoke* invoke) {
-  GenUnsafeGet(invoke, DataType::Type::kInt64, /*is_volatile=*/ true, codegen_);
+  GenUnsafeGet(invoke, DataType::Type::kInt64, /*is_volatile=*/ true, codegen_,
+               /*is_seq_cst=*/ false);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetReference(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kReference, /*is_volatile=*/ false, codegen_);
@@ -1083,7 +1088,8 @@ void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetReferenceVolatile(HInvoke* in
   GenUnsafeGet(invoke, DataType::Type::kReference, /*is_volatile=*/ true, codegen_);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetReferenceAcquire(HInvoke* invoke) {
-  GenUnsafeGet(invoke, DataType::Type::kReference, /*is_volatile=*/ true, codegen_);
+  GenUnsafeGet(invoke, DataType::Type::kReference, /*is_volatile=*/ true, codegen_,
+               /*is_seq_cst=*/ false);
 }
 void IntrinsicCodeGeneratorARM64::VisitJdkUnsafeGetByte(HInvoke* invoke) {
   GenUnsafeGet(invoke, DataType::Type::kInt8, /*is_volatile=*/ false, codegen_);
@@ -2082,6 +2088,86 @@ static void EmitLSESwap(CodeGeneratorARM64* codegen,
   }
 }
 
+static void EmitLSEBitwise(CodeGeneratorARM64* codegen,
+                           GetAndUpdateOp op,
+                           DataType::Type type,
+                           Register value,
+                           Register old_value,
+                           Register scratch,
+                           MemOperand ptr,
+                           bool acquire,
+                           bool release) {
+  MacroAssembler* masm = codegen->GetVIXLAssembler();
+  Register operand = value;
+  if (op == GetAndUpdateOp::kAnd) {
+    // ARMv8.1 LSE LDCLR computes `mem = mem & ~operand`; invert mask first
+    // using the caller-provided scratch register (already acquired in caller).
+    operand = scratch;
+    __ Mvn(operand, value);
+  }
+
+#define EMIT_LSE_BITWISE_FOR_OP(MASM_OP)                 \
+  do {                                                   \
+    switch (type) {                                      \
+      case DataType::Type::kUint8:                       \
+      case DataType::Type::kInt8:                        \
+        if (acquire && release) {                        \
+          __ MASM_OP##alb(operand, old_value, ptr);      \
+        } else if (acquire) {                            \
+          __ MASM_OP##ab(operand, old_value, ptr);       \
+        } else if (release) {                            \
+          __ MASM_OP##lb(operand, old_value, ptr);       \
+        } else {                                         \
+          __ MASM_OP##b(operand, old_value, ptr);        \
+        }                                                \
+        break;                                           \
+      case DataType::Type::kUint16:                      \
+      case DataType::Type::kInt16:                       \
+        if (acquire && release) {                        \
+          __ MASM_OP##alh(operand, old_value, ptr);      \
+        } else if (acquire) {                            \
+          __ MASM_OP##ah(operand, old_value, ptr);       \
+        } else if (release) {                            \
+          __ MASM_OP##lh(operand, old_value, ptr);       \
+        } else {                                         \
+          __ MASM_OP##h(operand, old_value, ptr);        \
+        }                                                \
+        break;                                           \
+      case DataType::Type::kInt32:                       \
+      case DataType::Type::kInt64:                       \
+        if (acquire && release) {                        \
+          __ MASM_OP##al(operand, old_value, ptr);       \
+        } else if (acquire) {                            \
+          __ MASM_OP##a(operand, old_value, ptr);        \
+        } else if (release) {                            \
+          __ MASM_OP##l(operand, old_value, ptr);        \
+        } else {                                         \
+          __ MASM_OP(operand, old_value, ptr);           \
+        }                                                \
+        break;                                           \
+      default:                                           \
+        LOG(FATAL) << "Unexpected type: " << type;       \
+        UNREACHABLE();                                   \
+    }                                                    \
+  } while (false)
+
+  switch (op) {
+    case GetAndUpdateOp::kAnd:
+      EMIT_LSE_BITWISE_FOR_OP(Ldclr);
+      break;
+    case GetAndUpdateOp::kOr:
+      EMIT_LSE_BITWISE_FOR_OP(Ldset);
+      break;
+    case GetAndUpdateOp::kXor:
+      EMIT_LSE_BITWISE_FOR_OP(Ldeor);
+      break;
+    default:
+      LOG(FATAL) << "Unexpected bitwise LSE op";
+      UNREACHABLE();
+  }
+#undef EMIT_LSE_BITWISE_FOR_OP
+}
+
 static void GenerateGetAndUpdate(CodeGeneratorARM64* codegen,
                                  GetAndUpdateOp get_and_update_op,
                                  DataType::Type load_store_type,
@@ -2124,7 +2210,7 @@ static void GenerateGetAndUpdate(CodeGeneratorARM64* codegen,
   DCHECK(use_load_acquire || use_store_release);
 
   if (codegen->ShouldUseLSE() &&
-      (get_and_update_op == GetAndUpdateOp::kAdd || get_and_update_op == GetAndUpdateOp::kSet) &&
+      get_and_update_op != GetAndUpdateOp::kAddWithByteSwap &&
       !arg.IsVRegister()) {
     DCHECK(arg.IsX() || arg.IsW());
     Register arg_reg = arg.IsX() ? arg.X() : arg.W();
@@ -2146,6 +2232,19 @@ static void GenerateGetAndUpdate(CodeGeneratorARM64* codegen,
                     MemOperand(ptr),
                     use_load_acquire,
                     use_store_release);
+        break;
+      case GetAndUpdateOp::kAnd:
+      case GetAndUpdateOp::kOr:
+      case GetAndUpdateOp::kXor:
+        EmitLSEBitwise(codegen,
+                       get_and_update_op,
+                       load_store_type,
+                       arg_reg,
+                       old_value_reg,
+                       new_value,
+                       MemOperand(ptr),
+                       use_load_acquire,
+                       use_store_release);
         break;
       default:
         LOG(FATAL) << "Unexpected LSE path for GetAndUpdateOp.";
@@ -4073,11 +4172,16 @@ void IntrinsicCodeGeneratorARM64::VisitReferenceGetReferent(HInvoke* invoke) {
                                                     referent_offset,
                                                     /*maybe_temp=*/ locations->GetTemp(0),
                                                     /*needs_null_check=*/ true,
-                                                    /*use_load_acquire=*/ true);
+                                                    /*use_load_acquire=*/ true,
+                                                    /*is_seq_cst=*/ false);
   } else {
     MemOperand field = HeapOperand(WRegisterFrom(obj), referent_offset);
-    codegen_->LoadAcquire(
-        invoke, DataType::Type::kReference, WRegisterFrom(out), field, /*needs_null_check=*/ true);
+    codegen_->LoadAcquire(invoke,
+                          DataType::Type::kReference,
+                          WRegisterFrom(out),
+                          field,
+                          /*needs_null_check=*/ true,
+                          /*is_seq_cst=*/ false);
     codegen_->MaybeGenerateReadBarrierSlow(invoke, out, out, obj, referent_offset);
   }
   __ Bind(slow_path->GetExitLabel());
@@ -4101,7 +4205,12 @@ void IntrinsicCodeGeneratorARM64::VisitReferenceRefersTo(HInvoke* invoke) {
   uint32_t monitor_offset = mirror::Object::MonitorOffset().Int32Value();
 
   MemOperand field = HeapOperand(obj, referent_offset);
-  codegen_->LoadAcquire(invoke, DataType::Type::kReference, tmp, field, /*needs_null_check=*/ true);
+  codegen_->LoadAcquire(invoke,
+                        DataType::Type::kReference,
+                        tmp,
+                        field,
+                        /*needs_null_check=*/ true,
+                        /*is_seq_cst=*/ false);
   codegen_->GetAssembler()->MaybeUnpoisonHeapReference(tmp);
 
   __ Cmp(tmp, other);
@@ -4230,7 +4339,7 @@ static void GenerateCodeForCalculationCRC32ValueOfBytes(MacroAssembler* masm,
   //   crc = ~crc
 
   vixl::aarch64::Label loop, done;
-  vixl::aarch64::Label process_4bytes, process_2bytes, process_1byte;
+  vixl::aarch64::Label process_8bytes, process_4bytes, process_2bytes, process_1byte;
   vixl::aarch64::Label aligned2, aligned4, aligned8;
 
   // Use VIXL scratch registers as the VIXL macro assembler won't use them in
@@ -4263,17 +4372,26 @@ static void GenerateCodeForCalculationCRC32ValueOfBytes(MacroAssembler* masm,
   __ Crc32w(out, out, array_elem);
 
   __ Bind(&aligned8);
-  __ Subs(len, len, 8);
-  // If len < 8 go to process data by 4 bytes, 2 bytes and a byte.
-  __ B(&process_4bytes, lo);
+  __ Subs(len, len, 16);
+  // If len < 16 go to process remaining 8, 4, 2, and 1 byte tails.
+  __ B(&process_8bytes, lo);
 
-  // The main loop processing data by 8 bytes.
+  // Main 2x-unrolled loop processing 16 bytes per iteration to halve loop
+  // overhead and saturate OoO CRC32X throughput on Cortex-A720/X4.
   __ Bind(&loop);
   __ Ldr(array_elem.X(), MemOperand(ptr, 8, PostIndex));
-  __ Subs(len, len, 8);
   __ Crc32x(out, out, array_elem.X());
-  // if len >= 8, process the next 8 bytes.
+  __ Ldr(array_elem.X(), MemOperand(ptr, 8, PostIndex));
+  __ Subs(len, len, 16);
+  __ Crc32x(out, out, array_elem.X());
+  // if len >= 16, process the next 16 bytes.
   __ B(&loop, hs);
+
+  // Process remaining [0, 15] bytes (len is in [-16, -1]; bit 3 is 1 iff >= 8 bytes).
+  __ Bind(&process_8bytes);
+  __ Tbz(len, 3, &process_4bytes);
+  __ Ldr(array_elem.X(), MemOperand(ptr, 8, PostIndex));
+  __ Crc32x(out, out, array_elem.X());
 
   // Process the data which is less than 8 bytes.
   // The code generated below works with values of len
@@ -5348,9 +5466,11 @@ static void GenerateVarHandleGet(HInvoke* invoke,
     }
   }
 
-  // ARM64 load-acquire instructions are implicitly sequentially consistent.
+  // Use LDAR for seq_cst (volatile) and LDAPR (when RCPC is available) strictly
+  // for acquire-only loads (`order == std::memory_order_acquire`).
   bool use_load_acquire =
       (order == std::memory_order_acquire) || (order == std::memory_order_seq_cst);
+  bool is_seq_cst = (order == std::memory_order_seq_cst);
   DCHECK(use_load_acquire || order == std::memory_order_relaxed);
 
   // Load the value from the target location.
@@ -5364,7 +5484,8 @@ static void GenerateVarHandleGet(HInvoke* invoke,
                                                    target.object,
                                                    MemOperand(tmp_ptr),
                                                    /*needs_null_check=*/ false,
-                                                   use_load_acquire);
+                                                   use_load_acquire,
+                                                   is_seq_cst);
     DCHECK(!byte_swap);
   } else {
     MemOperand address(target.object.X(), target.offset.X());
@@ -5384,7 +5505,8 @@ static void GenerateVarHandleGet(HInvoke* invoke,
       }
     }
     if (use_load_acquire) {
-      codegen->LoadAcquire(invoke, load_type, load_reg, address, /*needs_null_check=*/ false);
+      codegen->LoadAcquire(
+          invoke, load_type, load_reg, address, /*needs_null_check=*/ false, is_seq_cst);
     } else {
       codegen->Load(load_type, load_reg, address);
     }

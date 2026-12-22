@@ -622,6 +622,7 @@ cc_defaults {
     ],
     whole_static_libs: [
         "libcpu_features",
+        "libyasvara_gc_trigger_rs",
     ],
     cflags: [
         "-DBUILDING_LIBART",

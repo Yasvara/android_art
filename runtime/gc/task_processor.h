@@ -17,6 +17,8 @@
 #ifndef ART_RUNTIME_GC_TASK_PROCESSOR_H_
 #define ART_RUNTIME_GC_TASK_PROCESSOR_H_
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <set>
 
@@ -70,7 +72,17 @@ class TaskProcessor {
   // wait for one to be registered. If we time out, we return true.
   bool IsRunningThread(Thread* t, bool wait = false) REQUIRES(!lock_);
 
+  // Yasvara SM8735 heterogeneous GC scheduling: request affinity mask update (applied
+  // race-free on HeapTaskDaemon before running the next task, surviving cpuset_attach).
+  void SetDesiredCpuMask(uint32_t cpu_mask) {
+    desired_cpu_mask_.store(cpu_mask, std::memory_order_relaxed);
+    affinity_dirty_.store(true, std::memory_order_release);
+  }
+
  private:
+  void ApplyDaemonSchedulingPolicy();
+  void ApplyAffinityMask(uint32_t cpu_mask);
+
   // Wait briefly for running_thread_ to become non-null. Return false on timeout.
   bool WaitForThread(Thread* self) REQUIRES(lock_);
 
@@ -86,6 +98,9 @@ class TaskProcessor {
   bool is_running_ GUARDED_BY(lock_);
   std::multiset<HeapTask*, CompareByTargetRunTime> tasks_ GUARDED_BY(lock_);
   Thread* running_thread_ GUARDED_BY(lock_);
+  // Default SM8735 Silver+Mid mask (CPUs 0,1,5,6 = 0x63); always intersects background cpuset (0-1).
+  std::atomic<uint32_t> desired_cpu_mask_{0x63u};
+  std::atomic<bool> affinity_dirty_{true};
 
   DISALLOW_COPY_AND_ASSIGN(TaskProcessor);
 };

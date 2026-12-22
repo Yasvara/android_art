@@ -1161,6 +1161,12 @@ void Heap::GrowHeapOnJankPerceptibleSwitch() {
 void Heap::UpdateProcessState(ProcessState old_process_state, ProcessState new_process_state) {
   if (old_process_state != new_process_state) {
     const bool jank_perceptible = new_process_state == kProcessStateJankPerceptible;
+    time_based_gc_trigger_.SetProcessState(jank_perceptible);
+    time_based_gc_trigger_.SetLowMemoryMode(IsLowMemoryMode());
+    if (task_processor_ != nullptr) {
+      task_processor_->SetDesiredCpuMask(
+          time_based_gc_trigger_.RecommendedCpuMask(GetBytesAllocated(), growth_limit_));
+    }
     if (jank_perceptible) {
       // Transition back to foreground right away to prevent jank.
       RequestCollectorTransition(foreground_collector_type_, 0);
@@ -4084,6 +4090,7 @@ void Heap::GrowForUtilization(collector::GarbageCollector* collector_ran,
 
         uint64_t gc_cost_ms = NsToMs(current_gc_iteration_.GetThreadCpuTimeNs());
         uint64_t last_gc_start_time = current_gc_iteration_.GetStartTime();
+        time_based_gc_trigger_.SetLowMemoryMode(IsLowMemoryMode());
         time_based_gc_trigger_.GcCompleted(gc_type != collector::kGcTypeSticky,
                                            last_gc_start_time,
                                            num_bytes_alive_after_gc_,

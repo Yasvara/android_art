@@ -92,6 +92,17 @@ class Arm64InstructionSetFeatures final : public InstructionSetFeatures {
     return has_lse_;
   }
 
+  // ARMv8.3-A RCPC (LDAPR) for memory_order_acquire loads.
+  bool HasRCPC() const {
+    return has_rcpc_;
+  }
+
+  // Wide out-of-order cores (e.g. Cortex-A720/X4) perform better without the pre-RA
+  // in-order HSchedulerARM64 list scheduler (avoids live-range inflation / register spills).
+  bool NeedsInstructionScheduling() const {
+    return needs_instruction_scheduling_;
+  }
+
   bool HasFP16() const {
     return has_fp16_;
   }
@@ -128,7 +139,9 @@ class Arm64InstructionSetFeatures final : public InstructionSetFeatures {
                               bool has_lse,
                               bool has_fp16,
                               bool has_dotprod,
-                              bool has_sve)
+                              bool has_sve,
+                              bool has_rcpc = false,
+                              bool needs_instruction_scheduling = true)
       : InstructionSetFeatures(),
         fix_cortex_a53_835769_(needs_a53_835769_fix),
         fix_cortex_a53_843419_(needs_a53_843419_fix),
@@ -136,7 +149,9 @@ class Arm64InstructionSetFeatures final : public InstructionSetFeatures {
         has_lse_(has_lse),
         has_fp16_(has_fp16),
         has_dotprod_(has_dotprod),
-        has_sve_(has_sve) {
+        has_sve_(has_sve),
+        has_rcpc_(has_rcpc),
+        needs_instruction_scheduling_(needs_instruction_scheduling) {
   }
 
   // Bitmap positions for encoding features as a bitmap.
@@ -147,6 +162,7 @@ class Arm64InstructionSetFeatures final : public InstructionSetFeatures {
     kFP16BitField = 1 << 3,
     kDotProdBitField = 1 << 4,
     kSVEBitField = 1 << 5,
+    kRCPCBitField = 1 << 6,
   };
 
   const bool fix_cortex_a53_835769_;
@@ -156,6 +172,8 @@ class Arm64InstructionSetFeatures final : public InstructionSetFeatures {
   const bool has_fp16_;     // ARMv8.2 FP16 extensions.
   const bool has_dotprod_;  // optional in ARMv8.2, mandatory in ARMv8.4.
   const bool has_sve_;      // optional in ARMv8.2.
+  const bool has_rcpc_;     // ARMv8.3-A LDAPR acquire loads.
+  const bool needs_instruction_scheduling_;  // false on wide OoO cores (Cortex-A720/A76/X4).
 
   DISALLOW_COPY_AND_ASSIGN(Arm64InstructionSetFeatures);
 };
